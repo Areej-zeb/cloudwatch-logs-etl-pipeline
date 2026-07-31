@@ -1,0 +1,56 @@
+{
+  "job_name": "cloudwatch-logs-etl-job",
+  "description": "ETL job to process CloudWatch logs and store in S3",
+  "version": "1.0.0",
+  
+  "glue_settings": {
+    "glue_version": "4.0",
+    "worker_type": "G.1X",
+    "number_of_workers": 2,
+    "max_concurrent_runs": 1,
+    "timeout_minutes": 60,
+    "max_retries": 1
+  },
+  
+  "job_parameters": {
+    "LOG_GROUP_NAME": "/aws/application/sample-app",
+    "OUTPUT_BUCKET": "your-project-processed-logs",
+    "OUTPUT_PREFIX": "processed-logs",
+    "LOOKBACK_DAYS": "7"
+  },
+  
+  "additional_arguments": {
+    "--enable-continuous-cloudwatch-log": "true",
+    "--enable-spark-ui": "true",
+    "--enable-metrics": "true",
+    "--enable-glue-datacatalog": "true",
+    "--job-language": "python"
+  },
+  
+  "data_catalog": {
+    "database_name": "cloudwatch_logs_db",
+    "table_name": "processed_logs",
+    "location": "s3://your-project-processed-logs/processed-logs/"
+  },
+  
+  "partitioning": {
+    "partition_keys": ["year", "month", "day"],
+    "partition_projection": true
+  },
+  
+  "log_filtering": {
+    "log_levels": ["ERROR", "INFO"],
+    "exclude_levels": ["DEBUG", "TRACE", "WARN"]
+  },
+  
+  "output_format": {
+    "format": "parquet",
+    "compression": "snappy"
+  },
+  
+  "schedule": {
+    "enabled": false,
+    "cron_expression": "cron(0 2 * * ? *)",
+    "description": "Run daily at 2 AM UTC"
+  }
+}

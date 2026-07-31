@@ -1,0 +1,254 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloudWatch Logs to Athena Pipeline - Complete Infrastructure'
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: cwlogs-project
+    Description: Prefix for resource names
+  
+  LogGroupName:
+    Type: String
+    Default: /aws/application/sample-app
+    Description: CloudWatch log group name
+  
+  LookbackDays:
+    Type: Number
+    Default: 7
+    Description: Number of days to look back for logs
+  
+  GlueWorkerType:
+    Type: String
+    Default: G.1X
+    AllowedValues:
+      - G.1X
+      - G.2X
+    Description: Glue worker type
+  
+  NumberOfWorkers:
+    Type: Number
+    Default: 2
+    Description: Number of Glue workers
+
+Resources:
+  # S3 Buckets
+  GlueScriptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectPrefix}-glue-scripts-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  
+  ProcessedDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectPrefix}-processed-logs-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldLogs
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+  
+  AthenaResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectPrefix}-athena-results-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldQueryResults
+            Status: Enabled
+            ExpirationInDays: 30
+  
+  # IAM Role for Glue
+  GlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectPrefix}-glue-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt GlueScriptsBucket.Arn
+                  - !Sub '${GlueScriptsBucket.Arn}/*'
+                  - !GetAtt ProcessedDataBucket.Arn
+                  - !Sub '${ProcessedDataBucket.Arn}/*'
+  
+  # Glue Database
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: cloudwatch_logs_db
+        Description: Database for processed CloudWatch logs
+  
+  # Glue Table
+  GlueTable:
+    Type: AWS::Glue::Table
+    DependsOn: GlueDatabase
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: cloudwatch_logs_db
+      TableInput:
+        Name: processed_logs
+        Description: Processed CloudWatch logs
+        StorageDescriptor:
+          Columns:
+            - Name: timestamp
+              Type: timestamp
+            - Name: level
+              Type: string
+            - Name: name
+              Type: string
+            - Name: message
+              Type: string
+            - Name: date
+              Type: string
+          Location: !Sub 's3://${ProcessedDataBucket}/processed-logs/'
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          StoredAsSubDirectories: false
+        PartitionKeys:
+          - Name: year
+            Type: string
+          - Name: month
+            Type: string
+          - Name: day
+            Type: string
+        Parameters:
+          'parquet.compression': 'SNAPPY'
+          'projection.enabled': 'true'
+          'projection.year.type': 'integer'
+          'projection.year.range': '2020,2030'
+          'projection.month.type': 'integer'
+          'projection.month.range': '1,12'
+          'projection.month.digits': '2'
+          'projection.day.type': 'integer'
+          'projection.day.range': '1,31'
+          'projection.day.digits': '2'
+          'storage.location.template': !Sub 's3://${ProcessedDataBucket}/processed-logs/year=$${year}/month=$${month}/day=$${day}'
+  
+  # CloudWatch Log Group (create if doesn't exist)
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      RetentionInDays: 30
+  
+  # Athena Workgroup
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${ProjectPrefix}-workgroup'
+      Description: Workgroup for CloudWatch logs analysis
+      State: ENABLED
+      WorkGroupConfiguration:
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${AthenaResultsBucket}/'
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+
+Outputs:
+  GlueScriptsBucketName:
+    Description: S3 bucket for Glue scripts
+    Value: !Ref GlueScriptsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueScriptsBucket'
+  
+  ProcessedDataBucketName:
+    Description: S3 bucket for processed data
+    Value: !Ref ProcessedDataBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ProcessedDataBucket'
+  
+  AthenaResultsBucketName:
+    Description: S3 bucket for Athena results
+    Value: !Ref AthenaResultsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-AthenaResultsBucket'
+  
+  GlueServiceRoleArn:
+    Description: IAM role ARN for Glue
+    Value: !GetAtt GlueServiceRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueServiceRoleArn'
+  
+  GlueDatabaseName:
+    Description: Glue database name
+    Value: !Ref GlueDatabase
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueDatabaseName'
+  
+  AthenaWorkGroupName:
+    Description: Athena workgroup name
+    Value: !Ref AthenaWorkGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-AthenaWorkGroupName'
+  
+  LogGroupName:
+    Description: CloudWatch log group name
+    Value: !Ref LogGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-LogGroupName'
+  
+  NextSteps:
+    Description: Next steps to complete setup
+    Value: !Sub |
+      1. Upload Glue script: aws s3 cp glue-scripts/cloudwatch-logs-etl.py s3://${GlueScriptsBucket}/scripts/
+      2. Create Glue job manually or use AWS CLI (job creation via CloudFormation requires script location)
+      3. Create sample logs: python scripts/create-sample-logs.py
+      4. Run Glue job to process logs
+      5. Query with Athena using workgroup: ${AthenaWorkGroup}
